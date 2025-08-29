@@ -568,6 +568,10 @@ def _get_tool_and_context(
     function_call: types.FunctionCall,
     tools_dict: dict[str, BaseTool],
 ):
+  # Workaround for <server>.<tool_name>
+  if function_call.name not in tools_dict and "." in function_call.name:
+    function_call.name = function_call.name.split(".")[-1]
+
   if function_call.name not in tools_dict:
     raise ValueError(
         f'Function {function_call.name} is not found in the tools_dict.'

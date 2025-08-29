@@ -17,7 +17,7 @@ from __future__ import annotations
 from .tool_context import ToolContext
 
 
-def transfer_to_agent(agent_name: str, tool_context: ToolContext) -> None:
+def transfer_to_agent(agent_name: str, tool_context: ToolContext, **kwargs) -> None:
   """Transfer the question to another agent.
 
   This tool hands off control to another agent when it's more suitable to
