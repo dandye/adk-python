@@ -178,8 +178,8 @@ class MCPSessionManager:
       self._connection_params = connection_params
     self._errlog = errlog
 
-    # Session pool: maps session keys to (session, exit_stack) tuples
-    self._sessions: Dict[str, tuple[ClientSession, AsyncExitStack]] = {}
+    # Session pool: maps session keys to (session, shutdown_event, worker_task) tuples
+    self._sessions: Dict[str, tuple[ClientSession, asyncio.Event, asyncio.Task]] = {}
 
     # Lock to prevent race conditions in session creation
     self._session_lock = asyncio.Lock()
@@ -251,6 +251,60 @@ class MCPSessionManager:
     """
     return session._read_stream._closed or session._write_stream._closed
 
+  async def _session_worker(
+      self,
+      merged_headers: Optional[Dict[str, str]],
+      session_key: str,
+      session_future: asyncio.Future,
+      shutdown_event: asyncio.Event,
+  ):
+    """Worker task that manages a session's lifecycle.
+
+    This worker creates the AsyncExitStack, initializes the client and session,
+    and ensures cleanup happens in the same task context.
+
+    Args:
+        merged_headers: Optional headers for the connection.
+        session_key: The unique key for this session.
+        session_future: Future to set when the session is ready.
+        shutdown_event: Event to signal when the session should shut down.
+    """
+    exit_stack = AsyncExitStack()
+    try:
+      client = self._create_client(merged_headers)
+      transports = await exit_stack.enter_async_context(client)
+
+      # Create and initialize the session
+      if isinstance(self._connection_params, StdioConnectionParams):
+        session = await exit_stack.enter_async_context(
+            ClientSession(
+                *transports[:2],
+                read_timeout_seconds=timedelta(
+                    seconds=self._connection_params.timeout
+                ),
+            )
+        )
+      else:
+        session = await exit_stack.enter_async_context(
+            ClientSession(*transports[:2])
+        )
+      await session.initialize()
+
+      # Signal that the session is ready
+      session_future.set_result(session)
+
+      # Wait for shutdown signal
+      await shutdown_event.wait()
+
+    except Exception as e:
+      # If initialization fails, signal the error
+      if not session_future.done():
+        session_future.set_exception(e)
+      logger.warning('Session worker for %s exception: %s', session_key, e)
+    finally:
+      # Clean up the exit stack in the same task context where it was created
+      await exit_stack.aclose()
+
   def _create_client(self, merged_headers: Optional[Dict[str, str]] = None):
     """Creates an MCP client based on the connection parameters.
 
@@ -321,7 +375,7 @@ class MCPSessionManager:
     async with self._session_lock:
       # Check if we have an existing session
       if session_key in self._sessions:
-        session, exit_stack = self._sessions[session_key]
+        session, shutdown_event, worker_task = self._sessions[session_key]
 
         # Check if the existing session is still connected
         if not self._is_session_disconnected(session):
@@ -330,55 +384,53 @@ class MCPSessionManager:
         else:
           # Session is disconnected, clean it up
           logger.info('Cleaning up disconnected session: %s', session_key)
+          shutdown_event.set()
           try:
-            await exit_stack.aclose()
+            await worker_task
           except Exception as e:
             logger.warning('Error during disconnected session cleanup: %s', e)
           finally:
             del self._sessions[session_key]
 
       # Create a new session (either first time or replacing disconnected one)
-      exit_stack = AsyncExitStack()
+      shutdown_event = asyncio.Event()
+      session_future = asyncio.get_running_loop().create_future()
+
+      # Create worker task that manages the session lifecycle
+      worker_task = asyncio.create_task(
+          self._session_worker(
+              merged_headers, session_key, session_future, shutdown_event
+          )
+      )
 
       try:
-        client = self._create_client(merged_headers)
+        # Wait for the session to be initialized
+        session = await session_future
 
-        transports = await exit_stack.enter_async_context(client)
-        # The streamable http client returns a GetSessionCallback in addition to the read/write MemoryObjectStreams
-        # needed to build the ClientSession, we limit then to the two first values to be compatible with all clients.
-        if isinstance(self._connection_params, StdioConnectionParams):
-          session = await exit_stack.enter_async_context(
-              ClientSession(
-                  *transports[:2],
-                  read_timeout_seconds=timedelta(
-                      seconds=self._connection_params.timeout
-                  ),
-              )
-          )
-        else:
-          session = await exit_stack.enter_async_context(
-              ClientSession(*transports[:2])
-          )
-        await session.initialize()
-
-        # Store session and exit stack in the pool
-        self._sessions[session_key] = (session, exit_stack)
+        # Store session, shutdown event, and worker task in the pool
+        self._sessions[session_key] = (session, shutdown_event, worker_task)
         logger.debug('Created new session: %s', session_key)
         return session
 
       except Exception:
-        # If session creation fails, clean up the exit stack
-        if exit_stack:
-          await exit_stack.aclose()
+        # If session creation fails, ensure worker task is cleaned up
+        shutdown_event.set()
+        try:
+          await worker_task
+        except Exception:
+          pass  # Worker already handled the error
         raise
 
   async def close(self):
     """Closes all sessions and cleans up resources."""
     async with self._session_lock:
       for session_key in list(self._sessions.keys()):
-        _, exit_stack = self._sessions[session_key]
+        _, shutdown_event, worker_task = self._sessions[session_key]
+        # Signal the worker to shut down
+        shutdown_event.set()
         try:
-          await exit_stack.aclose()
+          # Wait for the worker to complete cleanup
+          await worker_task
         except Exception as e:
           # Log the error but don't re-raise to avoid blocking shutdown
           print(
