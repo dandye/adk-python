@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import hashlib
 from io import StringIO
 import json
 import sys
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 from unittest.mock import Mock
 from unittest.mock import patch
 
@@ -261,10 +263,11 @@ class TestMCPSessionManager:
     """Test reusing an existing connected session."""
     manager = MCPSessionManager(self.mock_stdio_connection_params)
 
-    # Create mock existing session
+    # Create mock existing session with new structure (session, shutdown_event, worker_task)
     existing_session = MockClientSession()
-    existing_exit_stack = MockAsyncExitStack()
-    manager._sessions["stdio_session"] = (existing_session, existing_exit_stack)
+    shutdown_event = MagicMock()
+    worker_task = MagicMock()
+    manager._sessions["stdio_session"] = (existing_session, shutdown_event, worker_task)
 
     # Session is connected
     existing_session._read_stream._closed = False
@@ -284,20 +287,27 @@ class TestMCPSessionManager:
     """Test successful cleanup of all sessions."""
     manager = MCPSessionManager(self.mock_stdio_connection_params)
 
-    # Add mock sessions
+    # Add mock sessions with new structure
     session1 = MockClientSession()
-    exit_stack1 = MockAsyncExitStack()
-    session2 = MockClientSession()
-    exit_stack2 = MockAsyncExitStack()
+    shutdown_event1 = MagicMock()
+    shutdown_event1.set = MagicMock()
+    worker_task1 = MagicMock()
+    worker_task1.__await__ = lambda self: iter([])  # Make it awaitable
 
-    manager._sessions["session1"] = (session1, exit_stack1)
-    manager._sessions["session2"] = (session2, exit_stack2)
+    session2 = MockClientSession()
+    shutdown_event2 = MagicMock()
+    shutdown_event2.set = MagicMock()
+    worker_task2 = MagicMock()
+    worker_task2.__await__ = lambda self: iter([])  # Make it awaitable
+
+    manager._sessions["session1"] = (session1, shutdown_event1, worker_task1)
+    manager._sessions["session2"] = (session2, shutdown_event2, worker_task2)
 
     await manager.close()
 
-    # All sessions should be closed
-    exit_stack1.aclose.assert_called_once()
-    exit_stack2.aclose.assert_called_once()
+    # All sessions should have shutdown signaled
+    shutdown_event1.set.assert_called_once()
+    shutdown_event2.set.assert_called_once()
     assert len(manager._sessions) == 0
 
   @pytest.mark.asyncio
@@ -305,16 +315,25 @@ class TestMCPSessionManager:
     """Test cleanup when some sessions fail to close."""
     manager = MCPSessionManager(self.mock_stdio_connection_params)
 
-    # Add mock sessions
+    # Add mock sessions with new structure
     session1 = MockClientSession()
-    exit_stack1 = MockAsyncExitStack()
-    exit_stack1.aclose.side_effect = Exception("Close error 1")
+    shutdown_event1 = MagicMock()
+    shutdown_event1.set = MagicMock()
+
+    # Create a worker task that raises an exception
+    async def failing_worker():
+      raise Exception("Close error 1")
+
+    worker_task1 = asyncio.create_task(failing_worker())
 
     session2 = MockClientSession()
-    exit_stack2 = MockAsyncExitStack()
+    shutdown_event2 = MagicMock()
+    shutdown_event2.set = MagicMock()
+    worker_task2 = MagicMock()
+    worker_task2.__await__ = lambda self: iter([])  # Make it awaitable
 
-    manager._sessions["session1"] = (session1, exit_stack1)
-    manager._sessions["session2"] = (session2, exit_stack2)
+    manager._sessions["session1"] = (session1, shutdown_event1, worker_task1)
+    manager._sessions["session2"] = (session2, shutdown_event2, worker_task2)
 
     custom_errlog = StringIO()
     manager._errlog = custom_errlog
@@ -322,8 +341,9 @@ class TestMCPSessionManager:
     # Should not raise exception
     await manager.close()
 
-    # Good session should still be closed
-    exit_stack2.aclose.assert_called_once()
+    # All sessions should have shutdown signaled
+    shutdown_event1.set.assert_called_once()
+    shutdown_event2.set.assert_called_once()
     assert len(manager._sessions) == 0
 
     # Error should be logged
